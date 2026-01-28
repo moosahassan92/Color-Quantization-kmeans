@@ -1,0 +1,221 @@
+# Colab-ready: Color Quantization via K-Means (robust)
+# Run in Google Colab. Install dependencies if needed.
+
+!pip install scikit-image --quiet
+
+from google.colab import files
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.cluster import KMeans, MiniBatchKMeans
+import matplotlib.image as mpimg
+import cv2
+from skimage.metrics import structural_similarity as ssim
+from sklearn.metrics import silhouette_score
+import io
+import os
+import warnings
+warnings.filterwarnings("ignore")
+
+# --------------------------
+# 1) Upload image (or mount drive)
+# --------------------------
+print("Upload an image file (jpg/png). Use the file chooser.")
+uploaded = files.upload()
+if len(uploaded) == 0:
+    raise SystemExit("No file uploaded.")
+image_name = list(uploaded.keys())[0]
+print("Uploaded:", image_name)
+
+# --------------------------
+# 2) Utility functions
+# --------------------------
+def read_image_bytes_to_rgb(p_bytes):
+    # Read with cv2 from bytes to preserve all formats
+    arr = np.frombuffer(p_bytes, np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)  # supports alpha
+    if img is None:
+        raise ValueError("Could not decode image.")
+    # Handle grayscale: replicate channels
+    if len(img.shape) == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    # Convert BGRA/BGR -> RGB(A)
+    if img.shape[2] == 4:
+        # drop alpha or composite on white background:
+        alpha = img[:, :, 3] / 255.0
+        rgb = img[:, :, :3].astype(np.float32)
+        bg = np.ones_like(rgb) * 255.0
+        out = rgb * alpha[..., None] + bg * (1 - alpha[..., None])
+        img = out.astype(np.uint8)
+    else:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    return img
+
+def ensure_uint8(img):
+    if img.dtype == np.float32 or img.dtype == np.float64:
+        # assume 0-1 or 0-255; clip and convert
+        if img.max() <= 1.1:
+            img = (img * 255).astype(np.uint8)
+        else:
+            img = np.clip(img, 0, 255).astype(np.uint8)
+    elif img.dtype == np.uint8:
+        pass
+    else:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    return img
+
+def quantize_image_with_kmeans(img_rgb, k=8, use_minibatch=True, sample_fraction=1.0,
+                               random_state=0, batch_size=4096, max_iter=100, n_init=3):
+    h, w, c = img_rgb.shape
+    pixels = img_rgb.reshape(-1, 3)
+    # optionally sample pixels for fit
+    if sample_fraction < 1.0:
+        rng = np.random.RandomState(random_state)
+        idx = rng.choice(pixels.shape[0], int(pixels.shape[0] * sample_fraction), replace=False)
+        sample = pixels[idx]
+    else:
+        sample = pixels
+
+    if use_minibatch:
+        model = MiniBatchKMeans(n_clusters=k, batch_size=batch_size, random_state=random_state,
+                                max_iter=max_iter, n_init=n_init)
+    else:
+        model = KMeans(n_clusters=k, random_state=random_state, max_iter=max_iter, n_init=n_init)
+    model.fit(sample)
+    centers = np.clip(model.cluster_centers_, 0, 255).astype(np.uint8)
+    labels = model.predict(pixels)
+    quantized = centers[labels].reshape(h, w, 3)
+    return quantized, model
+
+def compute_metrics(original_rgb, quantized_rgb):
+    # ensure uint8
+    orig = ensure_uint8(original_rgb).astype(np.float32)
+    quant = ensure_uint8(quantized_rgb).astype(np.float32)
+    mse = np.mean((orig - quant) ** 2)
+    if mse == 0:
+        psnr = float('inf')
+    else:
+        PIXEL_MAX = 255.0
+        psnr = 20 * np.log10(PIXEL_MAX / np.sqrt(mse))
+    # SSIM: convert to grayscale for structural_similarity
+    try:
+        orig_gray = cv2.cvtColor(orig.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+        quant_gray = cv2.cvtColor(quant.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+        s = ssim(orig_gray, quant_gray, data_range=255)
+    except Exception:
+        s = None
+    return {"MSE": mse, "PSNR": psnr, "SSIM": s}
+
+# --------------------------
+# 3) Read uploaded image robustly
+# --------------------------
+image_bytes = list(uploaded.values())[0]
+img = read_image_bytes_to_rgb(image_bytes)
+img = ensure_uint8(img)
+print("Image shape:", img.shape, "dtype:", img.dtype)
+
+# --------------------------
+# 4) Quick visual
+# --------------------------
+plt.figure(figsize=(6,6))
+plt.imshow(img)
+plt.title("Original")
+plt.axis("off")
+plt.show()
+
+# --------------------------
+# 5) Hyperparameter exploration: Elbow & Silhouette
+# --------------------------
+def explore_k_values(img_rgb, k_min=2, k_max=12, sample_fraction=0.2, use_minibatch=True):
+    pixels = img_rgb.reshape(-1, 3)
+    K_vals = list(range(k_min, k_max+1))
+    inertias = []
+    silhouettes = []
+    for k in K_vals:
+        print("Fitting k =", k)
+        quant, model = quantize_image_with_kmeans(img_rgb, k=k, use_minibatch=use_minibatch,
+                                                  sample_fraction=sample_fraction)
+        inertias.append(model.inertia_)
+        # compute silhouette on a sample of pixels if too many
+        sample_pixels = pixels
+        if pixels.shape[0] > 100000:
+            rng = np.random.RandomState(0)
+            idx = rng.choice(pixels.shape[0], 50000, replace=False)
+            sample_pixels = pixels[idx]
+        # re-predict labels for sample_pixels
+        sample_labels = model.predict(sample_pixels)
+        try:
+            sil = silhouette_score(sample_pixels, sample_labels)
+        except Exception:
+            sil = None
+        silhouettes.append(sil)
+    return K_vals, inertias, silhouettes
+
+# run exploration (this may take some time for big images)
+K_vals, inertias, silhouettes = explore_k_values(img, k_min=2, k_max=12, sample_fraction=0.05)
+
+plt.figure(figsize=(10,4))
+plt.subplot(1,2,1)
+plt.plot(K_vals, inertias, marker='o')
+plt.title("Elbow: inertia vs k")
+plt.xlabel("k")
+plt.ylabel("inertia")
+plt.grid(True)
+
+plt.subplot(1,2,2)
+plt.plot(K_vals, silhouettes, marker='o')
+plt.title("Silhouette vs k")
+plt.xlabel("k")
+plt.ylabel("silhouette")
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+# --------------------------
+# 6) Choose k and quantize: change this k to experiment
+# --------------------------
+k = 8   # change to 4/6/10/12 as required
+quantized_img, model = quantize_image_with_kmeans(img, k=k, use_minibatch=True, sample_fraction=1.0,
+                                                  batch_size=4096, random_state=0, max_iter=200, n_init=5)
+
+# --------------------------
+# 7) Compute metrics & show results
+# --------------------------
+metrics = compute_metrics(img, quantized_img)
+print("Metrics for k =", k, ":\n", metrics)
+
+plt.figure(figsize=(12,6))
+plt.subplot(1,2,1)
+plt.imshow(img)
+plt.title("Original")
+plt.axis("off")
+
+plt.subplot(1,2,2)
+plt.imshow(quantized_img)
+plt.title(f"Quantized (k={k})")
+plt.axis("off")
+plt.show()
+
+# show palette
+centers = np.clip(model.cluster_centers_, 0, 255).astype(np.uint8)
+palette = np.zeros((50, 50 * len(centers), 3), dtype=np.uint8)
+for i, c in enumerate(centers):
+    palette[:, i*50:(i+1)*50, :] = c
+plt.figure(figsize=(8,1))
+plt.imshow(palette)
+plt.axis("off")
+plt.title("Palette (centroids)")
+plt.show()
+
+# --------------------------
+# 8) Save result and download
+# --------------------------
+out_name = f"quantized_k{k}.png"
+# convert RGB -> BGR for cv2.imwrite
+cv2.imwrite(out_name, cv2.cvtColor(quantized_img, cv2.COLOR_RGB2BGR))
+print("Saved:", out_name)
+files.download(out_name)
+
+# optionally: save centroid palette as small image
+palette_name = f"palette_k{k}.png"
+cv2.imwrite(palette_name, cv2.cvtColor(palette, cv2.COLOR_RGB2BGR))
+files.download(palette_name)
